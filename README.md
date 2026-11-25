@@ -36,10 +36,9 @@ Focused strict type validation uses TypeScript 5.9.3 with a temporary out-of-rep
 Adds `service_tier: "priority"` (Fast) or `service_tier: "ultrafast"` (Ultrafast for GPT-6.2 Sol) to ChatGPT-authenticated OpenAI Responses requests. Explicit request tiers are preserved. Supports only the `openai` / `openai-responses` route with ChatGPT OAuth; legacy Codex routes and API-key authentication are not supported. Run `/fast` to pick a speed directly for the current model: **Default** (no tier requested by the extension), **Fast**, or **Ultrafast** for GPT-6.2 Sol. The current speed is checked. Enter saves and closes; Esc changes nothing.
 
 - `/fast models [filter]` edits another model's saved speed without switching models. With no filter, Pi prompts you to search by model name or ID. Unavailable saved models can be reset.
-- `/fast subagents` opens the separate subagent Fast toggle; it doesn't set Ultrafast.
 - The terminal footer shows the current model's requested speed: **Default** (dim), **Fast** (theme accent), or **Ultrafast** (warning color). This is not the tier the backend actually served. RPC hosts keep the previous plain Fast/Ultrafast statuses and are blank at Default.
 
-Menu changes and inline commands save immediately and persist across sessions; they are not temporary overrides. Escape cancels the open selection; it does not undo earlier changes. With no saved configuration, Luna is on, other parent models are off, and the subagent-wide setting is off. Fast and Ultrafast may increase quota usage or cost. Existing Fast settings are not upgraded to Ultrafast.
+Menu changes and inline commands save immediately and persist across sessions; they are not temporary overrides. Escape cancels the open selection; it does not undo earlier changes. With no saved configuration, Luna is on and other models are off. Fast and Ultrafast may increase quota usage or cost. Existing Fast settings are not upgraded to Ultrafast.
 
 Available OpenAI models, including manually registered models such as `gpt-6.1-sol`, appear in the menu when ChatGPT authentication is available. Select the model in Pi, then run `/fast on` to save its Fast setting. No extension model-list update is needed.
 
@@ -52,13 +51,7 @@ Inline controls skip the picker and appear in Pi’s argument completions after 
 /fast status
 ```
 
-`/fast on` selects Fast (priority); `/fast ultrafast` selects Ultrafast for GPT-6.2 Sol only. `/fast status` reports both the current model and subagent settings. Control both together with:
-
-```text
-/fast all on
-/fast all off
-/fast all status
-```
+`/fast on` selects Fast (priority); `/fast ultrafast` selects Ultrafast for GPT-6.2 Sol only. `/fast status` reports the current model's saved speed.
 
 Control Luna explicitly through the same command:
 
@@ -68,17 +61,21 @@ Control Luna explicitly through the same command:
 /fast luna status
 ```
 
-Enable Fast mode as the default for supported native `pi-subagents` single-child and workflow launches:
+When loaded in a Pi subagent, the extension uses the same saved speed for that child's model. To load it by default with `pi-subagents`, add this to Pi's user `settings.json` (merge into any existing `subagents` block):
 
-```text
-/fast subagents on
-/fast subagents off
-/fast subagents status
+```json
+{
+  "subagents": {
+    "defaultSubagentOnlyExtensions": [
+      "~/.pi/agent/git/github.com/jtabke/pi-extensions/extensions/fast/index.ts"
+    ]
+  }
+}
 ```
 
-The subagent toggle adds `options.fast: true` to single-child `{ agent, task }` launches and workflows using a reply block (`workflow: true`), script path, named resource, or `options.script`. Explicit `options.fast: true` and `options.fast: false` values, as well as flat `fast` overrides, are preserved. Other options are retained. Management calls, including validation and scheduling, are unchanged; turning the default off does not force launches off. Fast mode supports only the native OpenAI Codex models allowed by `pi-subagents`; external runners and unsupported models fail through its normal validation. Individual workflow children can still override the workflow default.
+The example assumes the standard Pi agent directory and a GitHub package install. Restart Pi when idle after updating the extension and settings. If an agent already declares its own `subagentOnlyExtensions`, add the Fast path there instead of relying on the default. Leave the separate `pi-subagents` `fast` option unset with this setup; the extension only sets the request tier and no longer modifies launches. The old `/fast subagents` and `/fast all` commands no longer change settings, and the saved legacy `subagents` flag is ignored.
 
-Fast mode settings are stored in `~/.pi/agent/extensions/fast.json`. On startup, the extension migrates the former `luna-fast.json` file automatically. The old `{ "enabled": boolean }` format remains compatible and controls Luna only. Models from other providers and non-ChatGPT authentication do not support this extension's parent-session Fast mode. The machine-local setting is not stored in this repository.
+Fast mode settings are stored in `~/.pi/agent/extensions/fast.json`. On startup, the extension migrates the former `luna-fast.json` file automatically. The old `{ "enabled": boolean }` format remains compatible and controls Luna only. The machine-local setting is not stored in this repository.
 
 Focused Fast extension tests (requires Bun):
 

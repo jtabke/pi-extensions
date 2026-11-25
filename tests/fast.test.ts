@@ -81,80 +81,47 @@ test("direct speed selection saves and closes; reselecting the current speed is 
 	const h = harness(["Fast", "✓ Fast", "Default"]);
 	await h.command();
 	expect(h.dialogs).toHaveLength(1);
-	expect(config()).toEqual({ enabledModels: [sol.id, luna.id].sort(), subagents: false });
+	expect(config()).toEqual({ enabledModels: [sol.id, luna.id].sort() });
 	expect(h.statuses.fast).toBe("[accent]Fast");
 	await h.command();
 	expect(h.notices).toHaveLength(1);
 	await h.command();
-	expect(config()).toEqual({ enabledModels: [luna.id], subagents: false });
+	expect(config()).toEqual({ enabledModels: [luna.id] });
 	expect(h.statuses.fast).toBe("[dim]Default");
 });
 
-function subagentLaunches(): Record<string, unknown>[] {
-	return [
-		{ agent: "scout", task: "Inspect the code" },
-		{ workflow: true },
-		{ workflow: "./workflow.js" },
-		{ workflow: "parallel", args: { tasks: [] } },
-		{ options: { script: "return 1" } },
-	];
-}
-
-test("subagent menu saves default and applies it to current launch forms", async () => {
-	const h = harness(["On"]);
-	await h.command("subagents");
-	expect(config()).toEqual({ enabledModels: [luna.id], subagents: true });
-	for (const input of subagentLaunches()) {
-		h.events.tool_call({ toolName: "subagent", input });
-		expect(input.options).toMatchObject({ fast: true });
-		expect(input).not.toHaveProperty("fast");
-	}
-	await h.command("subagents off");
-	for (const input of subagentLaunches()) {
-		const original = structuredClone(input);
-		h.events.tool_call({ toolName: "subagent", input });
-		expect(input).toEqual(original);
-	}
-});
-
-test("subagent default preserves explicit nested and flat Fast overrides and other options", () => {
-	save({ subagents: true });
+test("legacy subagent default never alters launches while parent Fast still applies", async () => {
+	save({ enabledModels: [sol.id], subagents: true });
+	const saved = readFileSync(configPath, "utf8");
 	const h = harness();
-	for (const launch of subagentLaunches()) {
-		for (const fast of [false, true]) {
-			for (const flat of [false, true]) {
-				const options = { ...(launch.options as Record<string, unknown>), timeoutMs: 1000 };
-				const input = flat ? { ...launch, options, fast } : { ...launch, options: { ...options, fast } };
-				const original = structuredClone(input);
-				h.events.tool_call({ toolName: "subagent", input });
-				expect(input).toEqual(original);
-			}
-		}
-		const input = { ...launch, options: { ...(launch.options as Record<string, unknown>), timeoutMs: 1000 } };
-		h.events.tool_call({ toolName: "subagent", input });
-		expect(input.options).toEqual({ ...(launch.options as Record<string, unknown>), timeoutMs: 1000, fast: true });
-	}
-});
-
-test("subagent default ignores management, other tools, and malformed launch inputs", () => {
-	save({ subagents: true });
-	const h = harness();
+	const launch = { agent: "reviewer", task: "Review the change" };
 	for (const input of [
-		{ action: "status", id: "run" },
-		{ action: "validate", workflow: true },
-		{ action: "schedule.create", workflow: "./workflow.js" },
-		{ action: "resume", agent: "scout", task: "Inspect" },
-		{}, { agent: "scout" }, { task: "Inspect" }, { workflow: false }, { workflow: "" },
-		{ workflow: true, options: null }, { workflow: true, options: [] },
-		null, [],
+		{ ...launch },
+		{ ...launch, options: { model: "openai/gpt-6.2-astra" } },
+		{ workflow: true },
+		{ workflow: "parallel", args: { tasks: [] } },
+		{ ...launch, options: { fast: true, timeoutMs: 1000 } },
+		{ ...launch, options: { fast: false } },
 	]) {
 		const original = structuredClone(input);
-		h.events.tool_call({ toolName: "subagent", input });
+		await h.events.tool_call?.({ toolName: "subagent", input }, h.ctx);
 		expect(input).toEqual(original);
 	}
-	const input = { agent: "scout", task: "Inspect" };
-	h.events.tool_call({ toolName: "other", input });
-	expect(input).not.toHaveProperty("options");
+	const payload = { model: sol.id };
+	expect(h.events.before_provider_request({ payload }, h.ctx)).toEqual({ ...payload, service_tier: "priority" });
+	expect(readFileSync(configPath, "utf8")).toBe(saved);
+});
+
+test("retired subagent and all commands point to shared model settings without changing them", async () => {
+	save({ enabledModels: [sol.id], subagents: true });
+	const saved = readFileSync(configPath, "utf8");
+	const h = harness();
+	for (const args of ["subagents", "subagents on", "subagents off", "subagents status", "all on", "all off", "all status"]) {
+		await h.command(args);
+		expect(h.notices.pop()).toContain("/fast models");
+		expect(readFileSync(configPath, "utf8")).toBe(saved);
+	}
+	expect(h.dialogs).toEqual([]);
 });
 
 test("/fast models searches by name, edits another model, and leaves the active model alone", async () => {
@@ -163,7 +130,7 @@ test("/fast models searches by name, edits another model, and leaves the active 
 	await h.command("models");
 	expect(h.titles[0]).toContain("Speed for Luna");
 	expect(h.dialogs).toEqual([["✓ Fast", "Default"]]);
-	expect(config()).toEqual({ enabledModels: [], subagents: false });
+	expect(config()).toEqual({ enabledModels: [] });
 	expect(h.ctx.model).toBe(sol);
 	expect(h.statuses.fast).toBe("[dim]Default");
 });
@@ -180,7 +147,7 @@ test("/fast models can select from matching models and cancel without saving", a
 });
 
 test("unavailable saved models can only be reset", async () => {
-	save({ enabledModels: ["retired-model"], subagents: false });
+	save({ enabledModels: ["retired-model"] });
 	const h = harness(["Default"]);
 	await h.command("models retired");
 	expect(h.dialogs).toEqual([["Default"]]);
@@ -231,7 +198,7 @@ test("headless bare command does not enable Fast or open dialogs", async () => {
 test("quick current-model commands appear in argument completions", () => {
 	const h = harness();
 	expect(h.complete("").map((item: { value: string }) => item.value)).toEqual([
-		"on", "off", "ultrafast", "status", "models", "subagents",
+		"on", "off", "ultrafast", "status", "models",
 	]);
 	expect(h.complete("UL")).toMatchObject([{ value: "ultrafast" }]);
 	expect(h.complete("unknown")).toBeNull();
@@ -239,16 +206,16 @@ test("quick current-model commands appear in argument completions", () => {
 
 test("inline controls and status retain their existing behavior", async () => {
 	const h = harness();
-	await h.command("all on");
-	expect(config()).toEqual({ enabledModels: [sol.id, luna.id].sort(), subagents: true });
+	await h.command("on");
+	expect(config()).toEqual({ enabledModels: [sol.id, luna.id].sort() });
 	const saved = readFileSync(configPath, "utf8");
-	for (const args of ["status", "all status", "luna status", "subagents status", "invalid", "on extra"]) {
+	for (const args of ["status", "luna status", "invalid", "on extra"]) {
 		await h.command(args);
 		expect(readFileSync(configPath, "utf8")).toBe(saved);
 	}
-	await h.command("all off");
+	await h.command("off");
 	await h.command("luna off");
-	expect(config()).toEqual({ enabledModels: [], subagents: false });
+	expect(config()).toEqual({ enabledModels: [] });
 	await h.command("luna");
 	expect(config().enabledModels).toEqual([luna.id]);
 	expect(h.dialogs).toEqual([]);
@@ -257,30 +224,24 @@ test("inline controls and status retain their existing behavior", async () => {
 test("status reports the requested scope and unsupported current models without writing", async () => {
 	const h = harness([], unsupported);
 	await h.command("status");
-	expect(h.notices.pop()).toBe("Saved speed for Sol: unsupported.\nSaved subagent Fast setting: off.");
-	await h.command("all status");
-	expect(h.notices.pop()).toContain("unsupported");
+	expect(h.notices.pop()).toBe("Saved speed for Sol: unsupported.");
 	await h.command("luna status");
 	expect(h.notices.pop()).toBe("Saved speed for Luna: Fast.");
-	await h.command("subagents status");
-	expect(h.notices.pop()).toBe("Saved subagent Fast setting: off.");
 	expect(existsSync(configPath)).toBe(false);
 });
 
-test("unsupported, unauthenticated, and missing current models cannot partially update all", async () => {
+test("unsupported, unauthenticated, and missing current models cannot save a speed", async () => {
 	const missing = harness();
 	missing.ctx.model = undefined;
 	for (const h of [harness([], unsupported), harness([], sol, false), missing]) {
-		for (const args of ["on", "off", "all", "all on", "all off"]) {
+		for (const args of ["on", "off"]) {
 			await h.command(args);
 			expect(h.notices.pop()).toContain("does not support");
 			expect(existsSync(configPath)).toBe(false);
 		}
 	}
-	await missing.command("subagents on");
-	expect(config()).toEqual({ enabledModels: [luna.id], subagents: true });
 	await missing.command("luna off");
-	expect(config()).toEqual({ enabledModels: [], subagents: true });
+	expect(config()).toEqual({ enabledModels: [] });
 });
 
 test("legacy Luna settings migrate and remain visible in the menu", async () => {
@@ -288,7 +249,7 @@ test("legacy Luna settings migrate and remain visible in the menu", async () => 
 	const h = harness(["Fast"]);
 	await h.command("models luna");
 	expect(existsSync(join(configDir, "luna-fast.json"))).toBe(false);
-	expect(config()).toEqual({ enabledModels: [luna.id], subagents: false });
+	expect(config()).toEqual({ enabledModels: [luna.id] });
 });
 
 test("GPT-6.1 Sol can enable Fast without a hard-coded model allowlist", async () => {
@@ -296,7 +257,7 @@ test("GPT-6.1 Sol can enable Fast without a hard-coded model allowlist", async (
 	const h = harness(["Fast"], sol61);
 	h.ctx.modelRegistry.getAvailable = () => [luna, sol, sol61, unsupported];
 	await h.command();
-	expect(config()).toEqual({ enabledModels: [luna.id, sol61.id].sort(), subagents: false });
+	expect(config()).toEqual({ enabledModels: [luna.id, sol61.id].sort() });
 	const payload = { model: sol61.id };
 	expect(h.events.before_provider_request({ payload }, h.ctx)).toEqual({ ...payload, service_tier: "priority" });
 	await h.command("off");
@@ -306,7 +267,7 @@ test("GPT-6.1 Sol can enable Fast without a hard-coded model allowlist", async (
 const sol62 = { ...sol, id: "gpt-6.2-sol", name: "GPT-6.2 Sol" };
 
 test("GPT-6.2 Sol can select Ultrafast without upgrading existing Fast settings", async () => {
-	save({ enabledModels: [luna.id, sol62.id], subagents: true });
+	save({ enabledModels: [luna.id, sol62.id] });
 	const h = harness(["Ultrafast", undefined], sol62);
 	h.ctx.modelRegistry.getAvailable = () => [luna, sol62];
 	const payload = { model: sol62.id };
@@ -317,7 +278,7 @@ test("GPT-6.2 Sol can select Ultrafast without upgrading existing Fast settings"
 	expect(h.statuses.fast).toBe("[warning]Ultrafast");
 	await h.command();
 	expect(h.dialogs[1][0]).toBe("✓ Ultrafast · higher usage");
-	expect(config()).toEqual({ enabledModels: [luna.id, sol62.id].sort(), ultrafast: true, subagents: true });
+	expect(config()).toEqual({ enabledModels: [luna.id, sol62.id].sort(), ultrafast: true });
 	expect(request()).toEqual({ ...payload, service_tier: "ultrafast" });
 	expect(request({ ...payload, service_tier: "priority" })).toBeUndefined();
 	const lunaPayload = { model: luna.id };
@@ -330,20 +291,18 @@ test("GPT-6.2 Sol can select Ultrafast without upgrading existing Fast settings"
 	await h.command("ultrafast");
 	expect(request()).toEqual({ ...payload, service_tier: "ultrafast" });
 	await h.command("off");
-	expect(config()).toEqual({ enabledModels: [luna.id], subagents: true });
+	expect(config()).toEqual({ enabledModels: [luna.id] });
 	expect(request()).toBeUndefined();
 });
 
-test("Ultrafast cannot be set for unsupported models, authentication, or subagent scope", async () => {
+test("Ultrafast cannot be set for unsupported models, authentication, or Luna scope", async () => {
 	for (const h of [harness([], sol), harness([], sol62, false), harness([], { ...sol62, provider: "other" })]) {
 		await h.command("ultrafast");
 		expect(h.notices.pop()).toMatch(/only supported|does not support/);
 	}
 	const h = harness([], sol62);
-	for (const scope of ["all", "subagents", "luna"]) {
-		await h.command(`${scope} ultrafast`);
-		expect(h.notices.pop()).toContain("Usage:");
-	}
+	await h.command("luna ultrafast");
+	expect(h.notices.pop()).toContain("Usage:");
 	expect(existsSync(configPath)).toBe(false);
 });
 

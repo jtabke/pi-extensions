@@ -26,7 +26,6 @@ type FastMode = "off" | "on" | "ultrafast";
 type FastConfig = {
 	enabledModels: Set<string>;
 	ultrafast: boolean;
-	subagents: boolean;
 };
 
 function getMode(config: FastConfig, modelId: string | undefined): FastMode {
@@ -61,7 +60,6 @@ function readConfig(): FastConfig {
 	const fallback: FastConfig = {
 		enabledModels: new Set([LUNA_MODEL_ID]),
 		ultrafast: false,
-		subagents: false,
 	};
 	const configPath = existsSync(CONFIG_PATH) ? CONFIG_PATH : LEGACY_CONFIG_PATH;
 	if (!existsSync(configPath)) return fallback;
@@ -84,9 +82,6 @@ function readConfig(): FastConfig {
 			return {
 				enabledModels,
 				ultrafast: "ultrafast" in config && config.ultrafast === true,
-				subagents: "subagents" in config && typeof config.subagents === "boolean"
-					? config.subagents
-					: false,
 			};
 		}
 	} catch (error) {
@@ -102,7 +97,6 @@ function writeConfig(config: FastConfig): void {
 	const serialized = {
 		enabledModels: [...config.enabledModels].sort(),
 		...(getMode(config, ULTRAFAST_MODEL_ID) === "ultrafast" ? { ultrafast: true } : {}),
-		subagents: config.subagents,
 	};
 
 	try {
@@ -113,14 +107,11 @@ function writeConfig(config: FastConfig): void {
 	}
 }
 
-function setMode(target: { modelId?: string; subagents?: boolean }, mode: FastMode): void {
+function setMode(modelId: string, mode: FastMode): void {
 	const config = readConfig();
-	if (target.modelId !== undefined) {
-		if (mode === "off") config.enabledModels.delete(target.modelId);
-		else config.enabledModels.add(target.modelId);
-		if (target.modelId === ULTRAFAST_MODEL_ID) config.ultrafast = mode === "ultrafast";
-	}
-	if (target.subagents) config.subagents = mode === "on";
+	if (mode === "off") config.enabledModels.delete(modelId);
+	else config.enabledModels.add(modelId);
+	if (modelId === ULTRAFAST_MODEL_ID) config.ultrafast = mode === "ultrafast";
 	writeConfig(config);
 }
 
@@ -159,7 +150,7 @@ async function pickSpeed(ctx: ExtensionContext, modelId: string, modelName: stri
 	);
 	const mode = choice === undefined ? undefined : choices[labels.indexOf(choice)];
 	if (mode === undefined || mode === current) return;
-	setMode({ modelId }, mode);
+	setMode(modelId, mode);
 	updateStatus(ctx);
 	ctx.ui.notify(`${modelName} speed set to ${modeLabel(mode)}.`, "info");
 }
@@ -185,15 +176,6 @@ async function pickModelSpeed(ctx: ExtensionContext, filter: string): Promise<vo
 	if (modelId !== undefined) await pickSpeed(ctx, modelId, available.get(modelId) ?? modelId, available.has(modelId));
 }
 
-async function pickSubagentFast(ctx: ExtensionContext): Promise<void> {
-	const enabled = readConfig().subagents;
-	const labels = enabled ? ["✓ On", "Off"] : ["✓ Off", "On"];
-	const choice = await ctx.ui.select("Subagent Fast default · explicit per-launch settings take precedence", labels);
-	if (choice !== labels[1]) return;
-	setMode({ subagents: true }, enabled ? "off" : "on");
-	ctx.ui.notify(`Saved subagent Fast setting: ${enabled ? "off" : "on"}.`, "info");
-}
-
 export default function fast(pi: ExtensionAPI): void {
 	migrateLegacyConfig();
 
@@ -213,28 +195,6 @@ export default function fast(pi: ExtensionAPI): void {
 		};
 	});
 
-	pi.on("tool_call", (event) => {
-		if (
-			event.toolName !== "subagent" ||
-			!readConfig().subagents ||
-			!isPayload(event.input) ||
-			event.input.action !== undefined
-		) return;
-
-		const input = event.input;
-		if (input.options !== undefined && !isPayload(input.options)) return;
-		const options = input.options ?? {};
-		const launchesChild =
-			(typeof input.agent === "string" && typeof input.task === "string") ||
-			input.workflow === true ||
-			(typeof input.workflow === "string" && input.workflow.trim().length > 0) ||
-			typeof options.script === "string";
-		if (!launchesChild || input.fast !== undefined || options.fast !== undefined) return;
-
-		// Current pi-subagents lowers options into launch params during execute().
-		input.options = { ...options, fast: true };
-	});
-
 	pi.registerCommand("fast", {
 		description: "Pick a speed, or use on, off, ultrafast, or status for the current model",
 		getArgumentCompletions: (prefix) => {
@@ -242,24 +202,25 @@ export default function fast(pi: ExtensionAPI): void {
 				{ value: "on", label: "on", description: "Select Fast for the current model" },
 				{ value: "off", label: "off", description: "Reset the current model to Default" },
 				{ value: "ultrafast", label: "ultrafast", description: "Select Ultrafast for GPT-6.2 Sol" },
-				{ value: "status", label: "status", description: "Show the saved speed and subagent setting" },
+				{ value: "status", label: "status", description: "Show the saved speed for the current model" },
 				{ value: "models", label: "models", description: "Find and edit another model" },
-				{ value: "subagents", label: "subagents", description: "Configure the subagent Fast default" },
 			].filter(({ value }) => value.startsWith(prefix.trimStart().toLowerCase()));
 			return matches.length ? matches : null;
 		},
 		handler: async (args, ctx) => {
 			const input = args.trim();
 			const parts = input.toLowerCase().split(/\s+/).filter(Boolean);
-			if (!input || parts[0] === "models" || input.toLowerCase() === "subagents") {
+			if (parts[0] === "subagents" || parts[0] === "all") {
+				ctx.ui.notify("Use /fast models to set a speed per model. Subagents that load this extension share those settings.", "warning");
+				return;
+			}
+			if (!input || parts[0] === "models") {
 				if (!ctx.hasUI) {
-					ctx.ui.notify("Use /fast on|off|ultrafast|status or /fast subagents on|off|status without a UI.", "warning");
+					ctx.ui.notify("Use /fast on|off|ultrafast|status without a UI.", "warning");
 					return;
 				}
 				if (parts[0] === "models") {
 					await pickModelSpeed(ctx, input.slice("models".length).trim());
-				} else if (parts[0] === "subagents") {
-					await pickSubagentFast(ctx);
 				} else if (ctx.model && isEligible(ctx)) {
 					await pickSpeed(ctx, ctx.model.id, ctx.model.name, true);
 				} else {
@@ -267,38 +228,28 @@ export default function fast(pi: ExtensionAPI): void {
 				}
 				return;
 			}
-			const target = parts[0] === "luna" || parts[0] === "subagents" || parts[0] === "all"
-				? parts[0]
-				: "current";
-			const action = (target === "current" ? parts[0] : parts[1]) || "on";
-			const usage = "Usage: /fast [on | off | status | ultrafast] | /fast models [filter] | /fast all [on | off | status] | /fast luna [on | off | status] | /fast subagents [on | off | status]";
-
-			if (parts.length > (target === "current" ? 1 : 2) || (
-				action !== "on" && action !== "off" && action !== "status" && !(target === "current" && action === "ultrafast")
-			)) {
-				ctx.ui.notify(usage, "warning");
+			const luna = parts[0] === "luna";
+			const action = luna ? parts[1] ?? "on" : parts[0];
+			if (
+				parts.length > (luna ? 2 : 1) ||
+				(luna && action === "ultrafast") ||
+				(action !== "on" && action !== "off" && action !== "status" && action !== "ultrafast")
+			) {
+				ctx.ui.notify("Usage: /fast [on | off | status | ultrafast] | /fast models [filter] | /fast luna [on | off | status]", "warning");
 				return;
 			}
 
-			const usesCurrentModel = target === "current" || target === "all";
-			const modelId = target === "luna" ? LUNA_MODEL_ID : usesCurrentModel ? ctx.model?.id : undefined;
-			const modelName = target === "luna" ? "Luna" : ctx.model?.name ?? "Current model";
-			const subagents = target === "subagents" || target === "all";
+			const modelId = luna ? LUNA_MODEL_ID : ctx.model?.id;
+			const modelName = luna ? "Luna" : ctx.model?.name ?? "Current model";
+			const eligible = modelId !== undefined && (luna || isEligible(ctx));
 
 			if (action === "status") {
-				const config = readConfig();
-				const lines: string[] = [];
-				if (target !== "subagents") {
-					const status = usesCurrentModel && !isEligible(ctx)
-						? "unsupported" : getMode(config, modelId);
-					lines.push(`Saved speed for ${modelName}: ${status === "unsupported" ? status : modeLabel(status)}.`);
-				}
-				if (target !== "luna") lines.push(`Saved subagent Fast setting: ${config.subagents ? "on" : "off"}.`);
-				ctx.ui.notify(lines.join("\n"), "info");
+				const label = eligible ? modeLabel(getMode(readConfig(), modelId)) : "unsupported";
+				ctx.ui.notify(`Saved speed for ${modelName}: ${label}.`, "info");
 				return;
 			}
 
-			if (usesCurrentModel && !isEligible(ctx)) {
+			if (!eligible) {
 				ctx.ui.notify("The current model or authentication does not support this Fast mode.", "warning");
 				return;
 			}
@@ -306,12 +257,9 @@ export default function fast(pi: ExtensionAPI): void {
 				ctx.ui.notify("Ultrafast is only supported for GPT-6.2 Sol.", "warning");
 				return;
 			}
-			setMode({ modelId, subagents }, action);
-			if (modelId !== undefined) updateStatus(ctx);
-			const lines: string[] = [];
-			if (modelId !== undefined) lines.push(`${modelName} speed set to ${modeLabel(action)}.`);
-			if (subagents) lines.push(`Saved subagent Fast setting: ${action}.`);
-			ctx.ui.notify(lines.join("\n"), "info");
+			setMode(modelId, action);
+			updateStatus(ctx);
+			ctx.ui.notify(`${modelName} speed set to ${modeLabel(action)}.`, "info");
 		},
 	});
 }
