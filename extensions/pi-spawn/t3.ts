@@ -25,6 +25,7 @@ export interface T3ForegroundResultItem {
     content: Array<{ type: "text"; text: string }>;
   }>;
   errorMessage?: string;
+  sessionFile?: string;
 }
 
 export interface T3ForegroundDetails {
@@ -52,6 +53,9 @@ export interface T3AsyncSnapshotRun {
     agent: string;
     model: string;
     state: T3AsyncState;
+    task?: string;
+    progressText?: string;
+    sessionFile?: string;
   }>;
 }
 
@@ -109,6 +113,7 @@ export function buildForegroundDetails(
           ? [{ role: "assistant", content: [{ type: "text", text }] }]
           : [],
         ...(run.error ? { errorMessage: run.error } : {}),
+        ...(child.sessionFile ? { sessionFile: child.sessionFile } : {}),
       },
     ],
   };
@@ -155,6 +160,9 @@ export class T3AsyncPresenter {
           agent: child.name,
           model: `${child.spec.model.provider}/${child.spec.model.id}`,
           state,
+          task: run.task,
+          ...(run.lastActivity ? { progressText: run.lastActivity } : {}),
+          ...(child.sessionFile ? { sessionFile: child.sessionFile } : {}),
         },
       ],
     });

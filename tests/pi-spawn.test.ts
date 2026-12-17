@@ -477,6 +477,8 @@ describe("pi-spawn offline SDK integration", () => {
     );
     expect(firstSnap.runs[0].state).toBe("running");
     expect(firstSnap.runs[0].children[0].kind).toBe("step");
+    expect(firstSnap.runs[0].children[0].task).toBe("Long task");
+    expect(typeof firstSnap.runs[0].children[0].sessionFile).toBe("string");
     expect(lastSnap.runs[0].state).toBe("complete");
 
     await supervisor.shutdown();
@@ -783,6 +785,7 @@ describe("pi-spawn offline SDK integration", () => {
     expect(fg.details.results[0].agent).toBe("scout");
     expect(fg.details.results[0].finished).toBe(true);
     expect(fg.details.results[0].exitCode).toBe(0);
+    expect(typeof fg.details.results[0].sessionFile).toBe("string");
 
     // Background call returns T3-compatible details: { results: [], asyncId }
     const bg = await tools.get("subagent").execute(
