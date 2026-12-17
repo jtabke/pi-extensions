@@ -127,6 +127,29 @@ Shows quota in Pi's terminal footer while an OpenAI OAuth model is active. The m
 - **Legacy Codex OAuth (`openai-codex`):** shows numeric windows from the Codex usage endpoint using the active Pi login. If the credential is unavailable, run `/login openai-codex` where that provider is supported.
 - **API keys and other providers:** no automatic quota footer. Run `/openai-usage codex` from any model to query the locally signed-in Codex CLI on demand. The CLI read does not open credential files or start a model turn. No separate Ultrafast quota is inferred from the requested speed.
 
+### `pi-spawn`
+
+Standalone Pi subagent extension built directly on Pi's public SDK (`createAgentSession`, `DefaultResourceLoader`, `ModelRuntime`, `SessionManager`) with no companion extensions and no workflow DSL.
+
+- **Two compact model-facing tools:**
+  - `subagent` — launches dynamic one-off specialists (inline `role` separate from `task`, optional Markdown `profile`, `model`, `thinking`, explicit `tools` including `[]`, `skills`, `context`, `cwd`, `wait`) or continues an existing child by `id`. Emits T3-compatible foreground `details.results` and background `details: { results: [], asyncId }` + `subagent-async` (`PI_SUBAGENT_ASYNC_JSON:`) widget snapshots.
+  - `subagent_control` — `list`, `status`, `send` (`steer`, `followUp`, `interrupt`, including to busy children), `wait`, and `stop`.
+- **Operator controls & capability ceilings:** Configured under `piSpawn` in `~/.pi/agent/settings.json` (and optionally tightened in `.pi/settings.json`). `delegatedTools` is independent of the parent's active tools, so a delegation-only parent can still launch authorized editing children while unauthorized requests are rejected rather than silently narrowed. `tools: []` creates a strictly zero-tool child.
+- **T3 runtime-mode preservation:** Reads `T3_PI_RUNTIME_MODE` and enforces `approval-required` / `auto-accept-edits` boundaries inside child sessions rather than silently bypassing T3 approvals.
+- **Native child extensions, live chat transcripts & interactive UI:** Loads approved Pi extensions listed in `piSpawn.childExtensions` (such as `extensions/fast/index.ts`) natively into children. Persists metadata under `~/.pi/agent/pi-spawn/sessions/`, native Pi JSONL transcripts under `~/.pi/agent/pi-spawn/transcripts/`, and live-updating readable Markdown chats under `~/.pi/agent/pi-spawn/chats/<id>.md` (linked directly in tool results and completion notices). Running bare `/spawn` opens an interactive picker (in both T3 Code and Pi TUI) to inspect chats and manually steer, reply, interrupt, or stop children without typing IDs.
+
+```text
+/spawn [list | chat <id> | inspect <id> | reply <id> <msg> | steer <id> <msg> | interrupt <id> <msg> | stop [id|all] | profiles | policy]
+```
+
+> **Note:** If you also have `npm:pi-subagents` installed in `~/.pi/agent/settings.json`, disable/remove `pi-subagents` or set `piSpawn.toolName` to another name before restarting Pi so the two extensions do not conflict on the `subagent` tool name.
+
+Focused offline SDK tests (requires Bun and installed Pi 1.10.0):
+
+```bash
+bun test tests/pi-spawn.test.ts
+```
+
 Machine-local settings and credentials for all extensions remain outside this repository. They are not stored here.
 
 ## Install
