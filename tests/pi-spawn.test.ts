@@ -43,6 +43,7 @@ const { createPiSpawnExtension } = await import("../extensions/pi-spawn/index.ts
 const { T3_ASYNC_WIDGET_KEY, T3_ASYNC_WIDGET_PREFIX } = await import(
   "../extensions/pi-spawn/t3.ts"
 );
+const { TUI_WIDGET_KEY } = await import("../extensions/pi-spawn/ui.ts");
 
 // Block any accidental network access in tests.
 const originalFetch = globalThis.fetch;
@@ -939,6 +940,91 @@ describe("pi-spawn offline SDK integration", () => {
     const waited = await supervisor.waitForChild(fg.details.childId);
     expect(waited.run?.result).toContain("Manual follow-up from /spawn");
     expect(readFileSync(chatFile, "utf8")).toContain("Manual follow-up from /spawn");
+
+    await handlers.get("session_shutdown")!({}, ctx);
+    expect(statuses.at(-1)).toEqual({ key: "pi-spawn", value: undefined });
+  });
+
+  test("TUI mode never leaks raw PI_SUBAGENT_ASYNC_JSON widget and renders compact active widget instead", async () => {
+    const tools = new Map<string, any>();
+    const handlers = new Map<string, Function>();
+    const widgets: Array<{ key: string; lines: string[] | undefined }> = [];
+    const statuses: Array<{ key: string; value: string | undefined }> = [];
+
+    const runner = new SdkSessionRunner({
+      streamFn: makeSyntheticStream(() => ({ text: "done", delayMs: 80 })),
+    });
+    const supervisor = new SpawnSupervisor({
+      agentDir,
+      runner,
+      overrides: { t3Compat: true },
+    });
+
+    const ext = createPiSpawnExtension({ supervisor, agentDir });
+    ext({
+      registerTool: (t: any) => tools.set(t.name, t),
+      registerCommand: () => {},
+      on: (ev: string, fn: Function) => handlers.set(ev, fn),
+      sendMessage: () => {},
+      sendUserMessage: () => {},
+    } as any);
+
+    const ctx = createFakeParentContext({
+      sessionId: "parent-tui-bg",
+      sessionFile: join(rootDir, "parent-tui-bg.jsonl"),
+      mode: "tui",
+      statuses,
+      widgets,
+    });
+
+    await handlers.get("session_start")!({}, ctx);
+
+    const longTask =
+      "Implement 3 CLI fixes in SolidWorksCLI so assembly reference swaps and COTS deduplication default to fast, non-blocking methods.\n\nDetails:\n1. Fix rebuild defaults.";
+    const bg = await tools.get("subagent").execute(
+      "call_tui_bg",
+      {
+        name: "cli-fast-assembly-replace",
+        role: "Implement CLI fixes.",
+        task: longTask,
+        tools: [],
+        wait: false,
+      },
+      undefined,
+      undefined,
+      ctx,
+    );
+
+    // Background tool result renders agent name & model cleanly in TUI.
+    const fakeTheme = { fg: (_c: string, v: string) => v, bold: (v: string) => v };
+    const bgResultView = tools.get("subagent").renderResult(
+      bg,
+      { expanded: false, isPartial: false },
+      fakeTheme,
+      {},
+    );
+    const renderedBg = bgResultView.render(120).join("\n");
+    expect(renderedBg).toContain("cli-fast-assembly-replace");
+    expect(renderedBg).toContain(`${defaultModel.provider}/${defaultModel.id}`);
+
+    // Wait for background run to finish.
+    await supervisor.waitForChild(bg.details.childId);
+
+    // T3 raw JSON widget must NEVER be emitted in TUI mode.
+    expect(widgets.some((w) => w.key === T3_ASYNC_WIDGET_KEY)).toBe(false);
+    expect(
+      widgets.some((w) => w.lines?.some((line) => line.includes(T3_ASYNC_WIDGET_PREFIX))),
+    ).toBe(false);
+
+    // Compact TUI active widget was shown while running (single-line, truncated) and cleared when done.
+    const activeUpdates = widgets.filter((w) => w.key === TUI_WIDGET_KEY);
+    const runningUpdate = activeUpdates.find((w) => Array.isArray(w.lines) && w.lines.length > 0);
+    expect(runningUpdate).toBeDefined();
+    expect(runningUpdate!.lines!.length).toBe(1);
+    expect(runningUpdate!.lines![0]).toContain("cli-fast-assembly-replace");
+    expect(runningUpdate!.lines![0]).not.toContain("\n");
+    expect(runningUpdate!.lines![0]).toContain("…");
+    expect(activeUpdates.at(-1)).toEqual({ key: TUI_WIDGET_KEY, lines: undefined });
 
     await handlers.get("session_shutdown")!({}, ctx);
     expect(statuses.at(-1)).toEqual({ key: "pi-spawn", value: undefined });

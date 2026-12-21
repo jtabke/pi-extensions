@@ -173,7 +173,9 @@ export class T3AsyncPresenter {
   }
 
   publish(ctx: ExtensionContext | undefined): void {
-    if (!this.enabled || !ctx?.hasUI) return;
+    // Only RPC hosts (e.g. T3 Code) parse the raw PI_SUBAGENT_ASYNC_JSON widget.
+    // Never emit it in Pi's terminal TUI, where it would render as a raw JSON wall.
+    if (!this.enabled || !ctx?.hasUI || ctx.mode !== "rpc") return;
     if (this.tracked.size === 0) return;
 
     const payload = `${T3_ASYNC_WIDGET_PREFIX}${JSON.stringify(this.snapshot())}`;
@@ -193,7 +195,7 @@ export class T3AsyncPresenter {
 
   clear(ctx: ExtensionContext | undefined): void {
     this.tracked.clear();
-    if (!this.enabled || !ctx?.hasUI) return;
+    if (!this.enabled || !ctx?.hasUI || ctx.mode !== "rpc") return;
     try {
       ctx.ui.setWidget(T3_ASYNC_WIDGET_KEY, undefined);
     } catch {

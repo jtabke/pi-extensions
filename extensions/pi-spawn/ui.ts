@@ -10,6 +10,8 @@ import type { SpawnSupervisor } from "./supervisor.ts";
 import type { ChildRecord } from "./types.ts";
 
 export const TUI_STATUS_KEY = "pi-spawn";
+export const TUI_WIDGET_KEY = "pi-spawn-active";
+const MAX_TUI_WIDGET_ROWS = 4;
 
 function formatElapsed(ms: number): string {
   if (ms < 1000) return "<1s";
@@ -69,10 +71,38 @@ export function formatPolicyText(supervisor: SpawnSupervisor): string {
   ].join("\n");
 }
 
+function compactTaskPreview(task: string | undefined, maxChars = 52): string {
+  if (!task) return "";
+  const single = task.replace(/\s+/g, " ").trim();
+  if (!single) return "";
+  return single.length > maxChars ? `${single.slice(0, maxChars - 1)}…` : single;
+}
+
+function formatActiveWidgetRow(child: ChildRecord, theme: Theme): string {
+  const latest = child.runs.at(-1);
+  const elapsed =
+    latest?.startedAt !== undefined ? formatElapsed(Date.now() - latest.startedAt) : undefined;
+  const rawActivity = latest?.lastActivity;
+  const isToolActivity = Boolean(rawActivity?.startsWith("using "));
+  const activity = isToolActivity ? rawActivity! : rawActivity ? "working" : "starting";
+  const taskPreview = compactTaskPreview(latest?.task, 52);
+
+  const head =
+    theme.fg("accent", `● ${child.name}`) +
+    theme.fg("dim", ` (${child.id}) · ${shortModel(child)}`);
+  const statusPart = isToolActivity
+    ? theme.fg("warning", ` · ${activity}`)
+    : theme.fg("dim", ` · ${activity}`);
+  const elapsedPart = elapsed ? theme.fg("dim", ` · ${elapsed}`) : "";
+  const taskPart = taskPreview ? theme.fg("muted", ` — ${taskPreview}`) : "";
+  return `${head}${statusPart}${elapsedPart}${taskPart}`;
+}
+
 /**
- * Compact live status bar shown ONLY in Pi's terminal TUI (`ctx.mode === "tui"`),
- * hidden automatically when the session has no subagents, and never emitted in
- * RPC/T3 mode so it cannot interfere with T3's `subagent-async` widget.
+ * Compact live status bar and running-subagents widget shown ONLY in Pi's
+ * terminal TUI (`ctx.mode === "tui"`). Both hide automatically when idle and
+ * are never emitted in RPC/T3 mode so they cannot interfere with T3's
+ * `subagent-async` widget.
  */
 export function updateTuiStatus(
   supervisor: SpawnSupervisor,
@@ -83,6 +113,7 @@ export function updateTuiStatus(
   if (children.length === 0) {
     try {
       ctx.ui.setStatus(TUI_STATUS_KEY, undefined);
+      ctx.ui.setWidget(TUI_WIDGET_KEY, undefined);
     } catch {
       // Ignore stale UI context.
     }
@@ -112,6 +143,23 @@ export function updateTuiStatus(
   try {
     const color = running.length > 0 ? "accent" : "dim";
     ctx.ui.setStatus(TUI_STATUS_KEY, ctx.ui.theme.fg(color, text));
+
+    if (running.length > 0) {
+      const lines = running
+        .slice(0, MAX_TUI_WIDGET_ROWS)
+        .map((child) => formatActiveWidgetRow(child, ctx.ui.theme));
+      if (running.length > MAX_TUI_WIDGET_ROWS) {
+        lines.push(
+          ctx.ui.theme.fg(
+            "dim",
+            `  … +${running.length - MAX_TUI_WIDGET_ROWS} more running · /spawn`,
+          ),
+        );
+      }
+      ctx.ui.setWidget(TUI_WIDGET_KEY, lines);
+    } else {
+      ctx.ui.setWidget(TUI_WIDGET_KEY, undefined);
+    }
   } catch {
     // Ignore stale UI context.
   }
@@ -121,6 +169,7 @@ export function clearTuiStatus(ctx: ExtensionContext | undefined): void {
   if (!ctx?.hasUI || ctx.mode !== "tui") return;
   try {
     ctx.ui.setStatus(TUI_STATUS_KEY, undefined);
+    ctx.ui.setWidget(TUI_WIDGET_KEY, undefined);
   } catch {
     // Ignore stale UI context.
   }
@@ -351,6 +400,8 @@ export function renderSubagentResult(
     childId?: string;
     status?: string;
     asyncId?: string;
+    agent?: string;
+    model?: string;
     chatFile?: string;
     results?: Array<{ agent?: string; model?: string; finished?: boolean; exitCode?: number }>;
   };
@@ -372,10 +423,12 @@ export function renderSubagentResult(
           ? theme.fg("accent", isAsync ? "● background" : "● running")
           : theme.fg("success", "✓ done");
 
-  const label = fgItem?.agent
-    ? `${fgItem.agent}${details.childId ? ` (${details.childId})` : ""}`
+  const agentName = fgItem?.agent ?? details.agent;
+  const label = agentName
+    ? `${agentName}${details.childId ? ` (${details.childId})` : ""}`
     : details.childId ?? "subagent";
-  const modelPart = fgItem?.model ? theme.fg("dim", ` · ${fgItem.model}`) : "";
+  const modelName = fgItem?.model ?? details.model;
+  const modelPart = modelName ? theme.fg("dim", ` · ${modelName}`) : "";
   const preview = oneLinePreview(text, 100);
   const chatHint = details.chatFile ? `\n${theme.fg("dim", `chat: ${details.chatFile}`)}` : "";
 

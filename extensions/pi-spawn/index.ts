@@ -206,6 +206,8 @@ export function createPiSpawnExtension(options?: {
               ],
               details: {
                 ...buildBackgroundDetails(child, run),
+                agent: child.name,
+                model: `${child.spec.model.provider}/${child.spec.model.id}`,
                 ...(child.chatFile ? { chatFile: child.chatFile } : {}),
               },
             };
