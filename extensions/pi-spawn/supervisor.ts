@@ -1,7 +1,9 @@
+import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { statSync } from "node:fs";
-import { resolve } from "node:path";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ChildChatLogger } from "./chat-log.ts";
 import { loadSpawnConfig, readT3RuntimeMode } from "./config.ts";
 import { resolveChildModel, resolveEffectiveTools } from "./policy.ts";
@@ -43,6 +45,76 @@ function resolveWorkingDir(baseCwd: string, requested?: string): string {
     throw new SpawnError(`Working directory is not a directory: ${cwd}`);
   }
   return cwd;
+}
+
+function createChildWorktree(
+  baseCwd: string,
+  childId: string,
+  agentDir: string | undefined,
+  persistent: boolean,
+): { worktreePath: string; repoRoot: string } {
+  let repoRoot: string;
+  try {
+    repoRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+      cwd: baseCwd,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  } catch {
+    throw new SpawnError(`worktree: true requires a Git repository (cwd: ${baseCwd}).`);
+  }
+
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    throw new SpawnError(`worktree: true requires at least one commit (HEAD) in ${repoRoot}.`);
+  }
+
+  const worktreesBase = persistent
+    ? join(agentDir ?? getAgentDir(), "pi-spawn", "worktrees")
+    : join(tmpdir(), "pi-spawn-worktrees");
+  mkdirSync(worktreesBase, { recursive: true });
+  const worktreePath = join(worktreesBase, childId);
+
+  try {
+    execFileSync("git", ["worktree", "add", "--detach", worktreePath, "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SpawnError(`Failed to create Git worktree at ${worktreePath}: ${detail}`);
+  }
+
+  return { worktreePath, repoRoot };
+}
+
+function cleanupChildWorktree(child: ChildRecord): "removed" | "preserved-dirty" | undefined {
+  if (!child.worktreePath || !existsSync(child.worktreePath)) return undefined;
+  try {
+    const status = execFileSync("git", ["status", "--porcelain"], {
+      cwd: child.worktreePath,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    if (status.length > 0) {
+      return "preserved-dirty";
+    }
+    const repoRoot = child.worktreeRepoRoot ?? child.worktreePath;
+    execFileSync("git", ["worktree", "remove", child.worktreePath], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return "removed";
+  } catch {
+    return "preserved-dirty";
+  }
 }
 
 function summarizeInputForApproval(input: unknown): string {
@@ -100,6 +172,7 @@ export class SpawnSupervisor {
   private readonly activeRuns = new Map<string, ActiveRunEntry>();
   private readonly pendingDeliveries: PendingParentDelivery[] = [];
   private readonly stateListeners = new Set<() => void>();
+  private readonly warnedMissingExtensions = new Set<string>();
   private disposed = false;
 
   constructor(options: SupervisorOptions = {}) {
@@ -256,7 +329,18 @@ export class SpawnSupervisor {
 
       const projectTrusted =
         typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
-      const cwd = resolveWorkingDir(ctx.cwd, request.cwd);
+      const baseCwd = resolveWorkingDir(ctx.cwd, request.cwd);
+      const childId = shortId("ag");
+      let cwd = baseCwd;
+      let worktreePath: string | undefined;
+      let worktreeRepoRoot: string | undefined;
+      if (request.worktree === true) {
+        const wt = createChildWorktree(baseCwd, childId, this.agentDir, store.persistent);
+        cwd = wt.worktreePath;
+        worktreePath = wt.worktreePath;
+        worktreeRepoRoot = wt.repoRoot;
+      }
+
       const profile = resolveProfile(request.profile, {
         agentDir: this.agentDir,
         cwd,
@@ -320,10 +404,11 @@ export class SpawnSupervisor {
 
       const now = Date.now();
       child = {
-        id: shortId("ag"),
+        id: childId,
         name: displayName,
         parentSessionId: store.parentSessionId,
         spec,
+        ...(worktreePath ? { worktreePath, worktreeRepoRoot } : {}),
         state: "idle",
         createdAt: now,
         updatedAt: now,
@@ -333,11 +418,19 @@ export class SpawnSupervisor {
       store.putChild(child);
     }
 
+    if (
+      request.timeoutSeconds !== undefined &&
+      (!Number.isFinite(request.timeoutSeconds) || request.timeoutSeconds < 0)
+    ) {
+      throw new SpawnError("timeoutSeconds must be a non-negative number.");
+    }
+
     const promptText = this.buildTaskPrompt(task, request.context);
     const active = await this.startRun(child, task, promptText, {
       background: !wait,
       toolCallId: options.toolCallId,
       skillsFromProfile,
+      timeoutSeconds: request.timeoutSeconds,
       onProgress: options.onProgress,
     });
 
@@ -375,6 +468,7 @@ export class SpawnSupervisor {
       background: boolean;
       toolCallId?: string;
       skillsFromProfile?: boolean;
+      timeoutSeconds?: number;
       onProgress?: (snapshot: ProgressSnapshot) => void;
     },
   ): Promise<ActiveRunEntry> {
@@ -434,9 +528,21 @@ export class SpawnSupervisor {
         runtimeMode,
         isBackground: () => isBackground,
         backgroundMutationsInRestrictedMode: this.config.backgroundMutationsInRestrictedMode,
+        defaultBashTimeoutSeconds: this.config.defaultBashTimeoutSeconds,
         skillsFromProfile: options.skillsFromProfile,
         modelRegistry: ctx.modelRegistry,
         callbacks: {
+          onMissingChildExtensions: (missingPaths) => {
+            const unseen = missingPaths.filter((p) => !this.warnedMissingExtensions.has(p));
+            if (unseen.length === 0) return;
+            for (const p of unseen) this.warnedMissingExtensions.add(p);
+            const msg = `pi-spawn: configured childExtensions path(s) not found (skipped): ${unseen.join(", ")}`;
+            if (this.ctx?.hasUI) {
+              this.ctx.ui.notify(msg, "warning");
+            } else {
+              console.warn(msg);
+            }
+          },
           onProgress: (snapshot) => {
             const prevActivity = run.lastActivity;
             run.lastActivity = snapshot.lastTool
@@ -533,20 +639,38 @@ export class SpawnSupervisor {
       progressListeners,
     };
 
+    const effectiveTimeoutSeconds =
+      options.timeoutSeconds ?? this.config.defaultTimeoutSeconds;
+    let runTimedOut = false;
+    let runTimer: ReturnType<typeof setTimeout> | undefined;
+    if (effectiveTimeoutSeconds > 0) {
+      runTimer = setTimeout(() => {
+        runTimedOut = true;
+        void handle.cancel();
+      }, effectiveTimeoutSeconds * 1000);
+    }
+
     const runPromise = handle
       .runPrompt(promptText)
       .then((outcome) => {
-        run.status = outcome.status;
+        if (runTimer) {
+          clearTimeout(runTimer);
+          runTimer = undefined;
+        }
+        run.status = runTimedOut ? "failed" : outcome.status;
         run.finishedAt = Date.now();
         run.result = outcome.text;
-        run.error = outcome.error;
-        run.stopReason = outcome.stopReason;
-        run.exitCode = outcome.exitCode;
+        run.error = runTimedOut
+          ? `Subagent run timed out after ${effectiveTimeoutSeconds}s.`
+          : outcome.error;
+        run.stopReason = runTimedOut ? "timeout" : outcome.stopReason;
+        run.exitCode = runTimedOut ? 1 : outcome.exitCode;
         run.usage = outcome.usage;
 
         child.usage = addUsage(child.usage, outcome.usage);
         if (child.state !== "closed") {
-          child.state = outcome.status === "cancelled" ? "interrupted" : "idle";
+          child.state =
+            runTimedOut || outcome.status === "cancelled" ? "interrupted" : "idle";
         }
         child.updatedAt = run.finishedAt;
         store.putChild(child);
@@ -554,6 +678,10 @@ export class SpawnSupervisor {
         return run;
       })
       .finally(() => {
+        if (runTimer) {
+          clearTimeout(runTimer);
+          runTimer = undefined;
+        }
         if (this.activeRuns.get(child.id) === activeEntry) {
           this.activeRuns.delete(child.id);
         }
@@ -719,7 +847,11 @@ export class SpawnSupervisor {
   async stopChild(
     childId: string,
     options: { close?: boolean } = {},
-  ): Promise<{ child: ChildRecord; wasRunning: boolean }> {
+  ): Promise<{
+    child: ChildRecord;
+    wasRunning: boolean;
+    worktreeCleanup?: "removed" | "preserved-dirty";
+  }> {
     const { store } = this.ensureReady();
     const child = store.getChild(childId);
     if (!child) {
@@ -735,7 +867,13 @@ export class SpawnSupervisor {
       await active.promise.catch(() => {});
     }
 
+    let worktreeCleanup: "removed" | "preserved-dirty" | undefined;
     if (options.close) {
+      worktreeCleanup = cleanupChildWorktree(child);
+      if (worktreeCleanup === "removed") {
+        delete child.worktreePath;
+        delete child.worktreeRepoRoot;
+      }
       child.state = "closed";
       child.updatedAt = Date.now();
       store.putChild(child);
@@ -743,7 +881,7 @@ export class SpawnSupervisor {
     }
 
     this.notifyStateChange();
-    return { child, wasRunning };
+    return { child, wasRunning, ...(worktreeCleanup ? { worktreeCleanup } : {}) };
   }
 
   async stopAll(options: { close?: boolean } = {}): Promise<number> {

@@ -186,6 +186,7 @@ export interface OpenSessionOptions {
   runtimeMode: T3RuntimeMode | undefined;
   isBackground: () => boolean;
   backgroundMutationsInRestrictedMode: boolean;
+  defaultBashTimeoutSeconds?: number;
   /** True when skills came from a user-authored profile rather than a model tool call. */
   skillsFromProfile?: boolean;
   modelRegistry?: ModelRegistry;
@@ -291,6 +292,7 @@ export class SdkSessionRunner {
         runtimeMode: options.runtimeMode,
         background: options.isBackground,
         backgroundMutationsInRestrictedMode: options.backgroundMutationsInRestrictedMode,
+        defaultBashTimeoutSeconds: options.defaultBashTimeoutSeconds,
         requestApproval: options.callbacks.requestApproval,
       }),
     ];
@@ -301,7 +303,15 @@ export class SdkSessionRunner {
       );
     }
 
-    const validChildExtensions = options.spec.childExtensions.filter((p) => existsSync(p));
+    const missingChildExtensions: string[] = [];
+    const validChildExtensions: string[] = [];
+    for (const extPath of options.spec.childExtensions) {
+      if (existsSync(extPath)) validChildExtensions.push(extPath);
+      else missingChildExtensions.push(extPath);
+    }
+    if (missingChildExtensions.length > 0) {
+      options.callbacks.onMissingChildExtensions?.(missingChildExtensions);
+    }
     const appendSystemPrompt = buildAppendSystemPrompts(options.spec, skillsText);
 
     const resourceLoader = new DefaultResourceLoader({

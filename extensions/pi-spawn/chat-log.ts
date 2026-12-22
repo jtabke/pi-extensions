@@ -194,7 +194,7 @@ export class ChildChatLogger {
       `- **State:** ${child.state}${latest ? ` (latest run: ${latest.status})` : ""}`,
       `- **Model:** \`${model}\`${child.spec.thinking ? ` · thinking: \`${child.spec.thinking}\`` : ""}`,
       `- **Tools:** ${tools}${child.spec.peerMessaging ? " + peer messaging" : ""}`,
-      `- **Working directory:** \`${child.spec.cwd}\``,
+      `- **Working directory:** \`${child.spec.cwd}\`${child.worktreePath ? " (isolated worktree)" : ""}`,
       `- **Runs:** ${child.runs.length}${elapsed ? ` · **Latest duration:** ${elapsed}` : ""}`,
       ...(child.usage.totalTokens > 0
         ? [

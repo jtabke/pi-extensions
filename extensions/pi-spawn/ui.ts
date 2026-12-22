@@ -66,6 +66,7 @@ export function formatPolicyText(supervisor: SpawnSupervisor): string {
     `defaultTools: [${cfg.defaultTools.join(", ")}]`,
     `allowedModels: ${cfg.allowedModels ? cfg.allowedModels.join(", ") : "(all available)"}`,
     `maxConcurrent: ${cfg.maxConcurrent}, maxChildren: ${cfg.maxChildren}`,
+    `timeouts: run=${cfg.defaultTimeoutSeconds > 0 ? `${cfg.defaultTimeoutSeconds}s` : "off"}, bash=${cfg.defaultBashTimeoutSeconds > 0 ? `${cfg.defaultBashTimeoutSeconds}s` : "off"}`,
     `childExtensions: ${cfg.childExtensions.length > 0 ? cfg.childExtensions.join(", ") : "(none)"}`,
     `T3 runtime mode: ${mode}, t3Compat: ${cfg.t3Compat}`,
   ].join("\n");

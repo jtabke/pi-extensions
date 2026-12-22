@@ -12,15 +12,28 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+	appendFileSync,
+	closeSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readSync,
+	renameSync,
+	statSync,
+	unlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { execFile } from "node:child_process";
 
 const LOG = join(homedir(), ".pi", "agent", "notify-debug.log");
 const SETTINGS = join(homedir(), ".pi", "agent", "notify-settings.json");
 const PROCESS_TIMEOUT_MS = 5000;
 const IS_SUBAGENT = process.env.PI_SUBAGENT_CHILD === "1";
+const LOG_MAX_BYTES = 64 * 1024;
+const LOG_KEEP_BYTES = 32 * 1024;
 
 type NotifySettings = {
 	enabled: boolean;
@@ -57,9 +70,49 @@ function parseSeconds(value: string): number | undefined {
 	return Math.round(seconds * 1000);
 }
 
+export function appendBoundedLog(
+	filePath: string,
+	line: string,
+	maxBytes = LOG_MAX_BYTES,
+	keepBytes = LOG_KEEP_BYTES,
+): void {
+	mkdirSync(dirname(filePath), { recursive: true });
+	appendFileSync(filePath, line);
+
+	const size = statSync(filePath).size;
+	if (size <= maxBytes) return;
+
+	const toRead = Math.min(keepBytes, size);
+	const buf = Buffer.alloc(toRead);
+	const fd = openSync(filePath, "r");
+	try {
+		readSync(fd, buf, 0, toRead, size - toRead);
+	} finally {
+		closeSync(fd);
+	}
+
+	const firstNewline = buf.indexOf(0x0a);
+	const trimmed =
+		firstNewline >= 0 && firstNewline + 1 < buf.length
+			? buf.subarray(firstNewline + 1)
+			: buf;
+
+	const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+	try {
+		writeFileSync(tmp, trimmed);
+		renameSync(tmp, filePath);
+	} finally {
+		try {
+			unlinkSync(tmp);
+		} catch {
+			// Best-effort temp cleanup.
+		}
+	}
+}
+
 function log(message: string): void {
 	try {
-		appendFileSync(LOG, `${new Date().toISOString()} ${message}\n`);
+		appendBoundedLog(LOG, `${new Date().toISOString()} ${message}\n`);
 	} catch {
 		// Ignore logging failures; notification should be best-effort.
 	}

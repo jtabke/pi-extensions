@@ -28,6 +28,8 @@ export const DEFAULT_CONFIG: SpawnConfig = {
   t3Compat: true,
   defaultWait: false,
   defaultProjectContext: true,
+  defaultTimeoutSeconds: 900,
+  defaultBashTimeoutSeconds: 300,
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -61,6 +63,12 @@ function readStringArray(value: unknown): string[] | undefined {
 
 function readPositiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isInteger(value) && value >= 1
+    ? value
+    : undefined;
+}
+
+function readNonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0
     ? value
     : undefined;
 }
@@ -136,6 +144,30 @@ function mergeSection(
   if (typeof raw.defaultWait === "boolean") next.defaultWait = raw.defaultWait;
   if (typeof raw.defaultProjectContext === "boolean") {
     next.defaultProjectContext = raw.defaultProjectContext;
+  }
+
+  const defaultTimeout = readNonNegativeInt(raw.defaultTimeoutSeconds);
+  if (defaultTimeout !== undefined) {
+    if (allowPrivilegedOverrides) {
+      next.defaultTimeoutSeconds = defaultTimeout;
+    } else if (defaultTimeout > 0) {
+      next.defaultTimeoutSeconds =
+        base.defaultTimeoutSeconds > 0
+          ? Math.min(base.defaultTimeoutSeconds, defaultTimeout)
+          : defaultTimeout;
+    }
+  }
+
+  const defaultBashTimeout = readNonNegativeInt(raw.defaultBashTimeoutSeconds);
+  if (defaultBashTimeout !== undefined) {
+    if (allowPrivilegedOverrides) {
+      next.defaultBashTimeoutSeconds = defaultBashTimeout;
+    } else if (defaultBashTimeout > 0) {
+      next.defaultBashTimeoutSeconds =
+        base.defaultBashTimeoutSeconds > 0
+          ? Math.min(base.defaultBashTimeoutSeconds, defaultBashTimeout)
+          : defaultBashTimeout;
+    }
   }
 
   return next;

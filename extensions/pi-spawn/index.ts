@@ -34,7 +34,9 @@ function formatChildSummary(child: ChildRecord): string {
 }
 
 function formatChatLink(child: ChildRecord): string {
-  return child.chatFile ? `\nChat: [${child.name} (${child.id}) chat](${child.chatFile})` : "";
+  const worktreeLine = child.worktreePath ? `\nWorktree: ${child.worktreePath}` : "";
+  const chatLine = child.chatFile ? `\nChat: [${child.name} (${child.id}) chat](${child.chatFile})` : "";
+  return `${worktreeLine}${chatLine}`;
 }
 
 function formatRunOutput(child: ChildRecord, run: RunRecord): string {
@@ -90,6 +92,12 @@ export function createPiSpawnExtension(options?: {
 
     // Tool 1: `subagent` — launch a dynamic specialist or continue an existing child by ID.
     // Preserves exact T3 Code native child card & async tracking compatibility.
+    const discoveredProfiles = discoverProfiles({ agentDir: options?.agentDir });
+    const profileNamesHint =
+      discoveredProfiles.length > 0
+        ? ` Available user profiles: ${discoveredProfiles.map((p) => `${p.name} (${p.description})`).join("; ")}.`
+        : "";
+
     const subagentParams = Type.Object({
       task: Type.String({
         description: "Self-contained assignment for the specialist.",
@@ -106,7 +114,7 @@ export function createPiSpawnExtension(options?: {
       ),
       profile: Type.Optional(
         Type.String({
-          description: "Optional Markdown profile name for reusable defaults.",
+          description: `Optional Markdown profile name for reusable defaults.${profileNamesHint}`,
         }),
       ),
       name: Type.Optional(
@@ -163,13 +171,26 @@ export function createPiSpawnExtension(options?: {
             "Wait for completion and return output inline (true), or run in background and return ID immediately (false).",
         }),
       ),
+      timeoutSeconds: Type.Optional(
+        Type.Number({
+          minimum: 0,
+          description:
+            "Optional per-run wall-clock timeout in seconds (0 disables; defaults to piSpawn.defaultTimeoutSeconds).",
+        }),
+      ),
+      worktree: Type.Optional(
+        Type.Boolean({
+          description:
+            "Launch in a fresh detached Git worktree at HEAD so concurrent writers stay isolated (default false).",
+        }),
+      ),
     });
 
     pi.registerTool({
       name: initialConfig.toolName,
       label: "Subagent",
       description:
-        "Launch a dynamic specialist (inline role + task, model/thinking, explicit tools including [], skills) or continue an existing specialist by id. Supports foreground (wait: true) and background (wait: false) execution on one unified lifecycle.",
+        `Launch a dynamic specialist (inline role + task, optional profile, model/thinking, explicit tools including [], skills, optional isolated worktree) or continue an existing specialist by id. Supports foreground (wait: true) and background (wait: false) execution on one unified lifecycle.${profileNamesHint}`,
       parameters: subagentParams,
       async execute(toolCallId, params, signal, onUpdate, ctx) {
         try {
@@ -300,6 +321,7 @@ export function createPiSpawnExtension(options?: {
               const lines = [
                 formatChildSummary(child),
                 `session: ${child.sessionId ?? "(not started)"}`,
+                ...(child.worktreePath ? [`worktree: ${child.worktreePath}`] : []),
                 ...(child.chatFile ? [`chat: [${child.name} (${child.id}) chat](${child.chatFile})`] : []),
                 `runs: ${child.runs.length}`,
                 ...(latest?.lastActivity ? [`activity: ${latest.lastActivity}`] : []),
@@ -370,19 +392,32 @@ export function createPiSpawnExtension(options?: {
                   details: { stopped: count },
                 };
               }
-              const { child, wasRunning } = await supervisor.stopChild(params.id, {
+              const { child, wasRunning, worktreeCleanup } = await supervisor.stopChild(params.id, {
                 close: params.close,
               });
+              const wtNote =
+                worktreeCleanup === "removed"
+                  ? " (cleaned up worktree)"
+                  : worktreeCleanup === "preserved-dirty"
+                    ? ` (preserved worktree with changes at ${child.worktreePath})`
+                    : "";
               return {
                 content: [
                   {
                     type: "text",
-                    text: wasRunning
-                      ? `Stopped ${child.name} (${child.id}).`
-                      : `${child.name} (${child.id}) was not running (state: ${child.state}).`,
+                    text:
+                      (wasRunning
+                        ? `Stopped ${child.name} (${child.id}).`
+                        : `${child.name} (${child.id}) was not running (state: ${child.state}).`) +
+                      wtNote,
                   },
                 ],
-                details: { childId: child.id, wasRunning, state: child.state },
+                details: {
+                  childId: child.id,
+                  wasRunning,
+                  state: child.state,
+                  ...(worktreeCleanup ? { worktreeCleanup } : {}),
+                },
               };
             }
           }

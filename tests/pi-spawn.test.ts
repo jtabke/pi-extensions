@@ -1,20 +1,27 @@
 import { afterAll, beforeAll, describe, expect, mock, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-// Resolve installed Pi 1.10.0 SDK packages so integration tests exercise real
+// Resolve the active installed Pi SDK release so integration tests exercise real
 // `createAgentSession`, `DefaultResourceLoader`, `ModelRuntime`, and `SessionManager`
 // completely offline with zero paid inference.
-const piReleaseNodeModules = join(
-  homedir(),
-  ".pi",
-  "agent",
-  "install",
-  "releases",
-  "1.10.0",
-  "node_modules",
-);
+function resolveInstalledPiNodeModules(): string {
+  const installRoot = join(homedir(), ".pi", "agent", "install");
+  const currentVersionFile = join(installRoot, "current-version");
+  if (existsSync(currentVersionFile)) {
+    const version = readFileSync(currentVersionFile, "utf8").trim();
+    const candidate = join(installRoot, "releases", version, "node_modules");
+    if (existsSync(candidate)) return candidate;
+  }
+  const releasesDir = join(installRoot, "releases");
+  const latest = readdirSync(releasesDir).sort().at(-1);
+  if (!latest) throw new Error(`No Pi releases found under ${releasesDir}`);
+  return join(releasesDir, latest, "node_modules");
+}
+
+const piReleaseNodeModules = resolveInstalledPiNodeModules();
 
 const piSdk = await import(
   join(piReleaseNodeModules, "@earendil-works", "pi-coding-agent", "dist", "index.js")
@@ -952,12 +959,19 @@ describe("pi-spawn offline SDK integration", () => {
     const statuses: Array<{ key: string; value: string | undefined }> = [];
 
     const runner = new SdkSessionRunner({
-      streamFn: makeSyntheticStream(() => ({ text: "done", delayMs: 80 })),
+      agentDir,
+      modelRuntime: offlineRuntime,
+      configureSession: (session) => {
+        (session as any).agent.streamFunction = makeSyntheticStream(() => ({
+          text: "done",
+          delayMs: 80,
+        }));
+      },
     });
     const supervisor = new SpawnSupervisor({
       agentDir,
       runner,
-      overrides: { t3Compat: true },
+      configOverrides: { t3Compat: true },
     });
 
     const ext = createPiSpawnExtension({ supervisor, agentDir });
@@ -1028,5 +1042,176 @@ describe("pi-spawn offline SDK integration", () => {
 
     await handlers.get("session_shutdown")!({}, ctx);
     expect(statuses.at(-1)).toEqual({ key: "pi-spawn", value: undefined });
+  });
+
+  test("surfaces discovered user profiles in subagent tool description", () => {
+    const profAgentDir = join(rootDir, "agent-profiles-desc");
+    mkdirSync(join(profAgentDir, "agents"), { recursive: true });
+    writeFileSync(
+      join(profAgentDir, "agents", "scout.md"),
+      "---\nname: scout\ndescription: Fast read-only codebase scout\ntools: read, grep\n---\nScout body.\n",
+      "utf8",
+    );
+
+    const tools = new Map<string, any>();
+    const ext = createPiSpawnExtension({ agentDir: profAgentDir });
+    ext({
+      registerTool: (t: any) => tools.set(t.name, t),
+      registerCommand: () => {},
+      on: () => {},
+      sendMessage: () => {},
+      sendUserMessage: () => {},
+    } as any);
+
+    const subagentTool = tools.get("subagent");
+    expect(subagentTool.description).toContain("scout (Fast read-only codebase scout)");
+    expect(subagentTool.parameters.properties.profile.description).toContain("scout");
+  });
+
+  test("warns once when configured childExtensions path is missing", async () => {
+    const missingPath = join(rootDir, "does-not-exist-ext.ts");
+    const notices: string[] = [];
+    const runner = new SdkSessionRunner({
+      agentDir,
+      modelRuntime: offlineRuntime,
+      configureSession: (session) => {
+        (session as any).agent.streamFunction = makeSyntheticStream(() => ({ text: "ok" }));
+      },
+    });
+    const supervisor = new SpawnSupervisor({
+      agentDir,
+      runner,
+      configOverrides: { childExtensions: [missingPath], defaultTimeoutSeconds: 0 },
+    });
+
+    const ctx = createFakeParentContext({
+      sessionId: "parent-missing-ext",
+      notices,
+    });
+    supervisor.attachSession(ctx);
+
+    await supervisor.spawnOrContinue({ name: "c1", task: "first", tools: [], wait: true }, ctx);
+    await supervisor.spawnOrContinue({ name: "c2", task: "second", tools: [], wait: true }, ctx);
+
+    const missingWarnings = notices.filter((n) => n.includes(missingPath));
+    expect(missingWarnings.length).toBe(1);
+    await supervisor.shutdown();
+  });
+
+  test("run timeout cancels hung child, reports timeout failure, and releases concurrency slot", async () => {
+    const runner = new SdkSessionRunner({
+      agentDir,
+      modelRuntime: offlineRuntime,
+      configureSession: (session) => {
+        (session as any).agent.streamFunction = makeSyntheticStream(() => ({
+          text: "slow",
+          delayMs: 5000,
+        }));
+      },
+    });
+    const supervisor = new SpawnSupervisor({
+      agentDir,
+      runner,
+      configOverrides: { maxConcurrent: 1, defaultTimeoutSeconds: 0 },
+    });
+
+    const ctx = createFakeParentContext({ sessionId: "parent-timeout" });
+    supervisor.attachSession(ctx);
+
+    const res = await supervisor.spawnOrContinue(
+      { name: "slow-child", task: "hang", tools: [], wait: true, timeoutSeconds: 0.1 },
+      ctx,
+    );
+
+    expect(res.run.status).toBe("failed");
+    expect(res.run.stopReason).toBe("timeout");
+    expect(res.run.error).toContain("timed out");
+    expect(supervisor.activeCount()).toBe(0);
+    await supervisor.shutdown();
+  });
+
+  test("injects default bash timeout in child policy when omitted", async () => {
+    const { createChildPolicyExtension } = await import("../extensions/pi-spawn/policy.ts");
+    const handlers = new Map<string, Function>();
+    const ext = createChildPolicyExtension({
+      childId: "ag_test",
+      childName: "worker",
+      cwd: workspaceDir,
+      allowedTools: ["bash"],
+      allowPeerTools: false,
+      runtimeMode: "full-access",
+      background: () => false,
+      backgroundMutationsInRestrictedMode: false,
+      defaultBashTimeoutSeconds: 240,
+    });
+    ext({ on: (ev: string, fn: Function) => handlers.set(ev, fn) } as any);
+
+    const toolCall = handlers.get("tool_call")!;
+    const input: Record<string, unknown> = { command: "echo ok" };
+    const result = await toolCall({ toolName: "bash", input });
+    expect(result).toBeUndefined();
+    expect(input.timeout).toBe(240);
+
+    const explicit: Record<string, unknown> = { command: "echo ok", timeout: 30 };
+    await toolCall({ toolName: "bash", input: explicit });
+    expect(explicit.timeout).toBe(30);
+  });
+
+  test("worktree: true isolates child in detached Git worktree and cleans clean vs preserves dirty on close", async () => {
+    const repoDir = join(rootDir, "git-worktree-repo");
+    mkdirSync(repoDir, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repoDir });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "README.md"), "base\n", "utf8");
+    execFileSync("git", ["add", "README.md"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: repoDir });
+
+    const runner = new SdkSessionRunner({
+      agentDir,
+      modelRuntime: offlineRuntime,
+      configureSession: (session) => {
+        (session as any).agent.streamFunction = makeSyntheticStream(() => ({ text: "done" }));
+      },
+    });
+    const supervisor = new SpawnSupervisor({
+      agentDir,
+      runner,
+      configOverrides: { defaultTimeoutSeconds: 0 },
+    });
+    const ctx = createFakeParentContext({
+      sessionId: "parent-worktree",
+      cwd: repoDir,
+    });
+    supervisor.attachSession(ctx);
+
+    // 1. Clean worktree is removed on close.
+    const clean = await supervisor.spawnOrContinue(
+      { name: "wt-clean", task: "inspect", tools: ["read"], worktree: true, wait: true },
+      ctx,
+    );
+    const cleanPath = clean.child.worktreePath!;
+    expect(cleanPath).toBeDefined();
+    expect(existsSync(cleanPath)).toBe(true);
+    expect(clean.child.spec.cwd).toBe(cleanPath);
+
+    const stopClean = await supervisor.stopChild(clean.child.id, { close: true });
+    expect(stopClean.worktreeCleanup).toBe("removed");
+    expect(existsSync(cleanPath)).toBe(false);
+
+    // 2. Dirty worktree is preserved on close so edits are never lost.
+    const dirty = await supervisor.spawnOrContinue(
+      { name: "wt-dirty", task: "edit", tools: ["read", "write"], worktree: true, wait: true },
+      ctx,
+    );
+    const dirtyPath = dirty.child.worktreePath!;
+    writeFileSync(join(dirtyPath, "new-file.txt"), "uncommitted change\n", "utf8");
+
+    const stopDirty = await supervisor.stopChild(dirty.child.id, { close: true });
+    expect(stopDirty.worktreeCleanup).toBe("preserved-dirty");
+    expect(existsSync(dirtyPath)).toBe(true);
+    // Clean up test worktree afterwards.
+    execFileSync("git", ["worktree", "remove", "--force", dirtyPath], { cwd: repoDir });
+    await supervisor.shutdown();
   });
 });

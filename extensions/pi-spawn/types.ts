@@ -103,6 +103,10 @@ export interface SpawnConfig {
   defaultWait: boolean;
   /** Include project AGENTS.md/context files in children by default. */
   defaultProjectContext: boolean;
+  /** Default per-run wall-clock timeout in seconds (0 disables). */
+  defaultTimeoutSeconds: number;
+  /** Default `bash` tool timeout in seconds for children when omitted (0 disables). */
+  defaultBashTimeoutSeconds: number;
 }
 
 export interface ResolvedLaunchSpec {
@@ -149,6 +153,10 @@ export interface ChildRecord {
   sessionFile?: string;
   /** Live-updating readable Markdown transcript file for easy viewing in T3 / editors. */
   chatFile?: string;
+  /** Isolated Git worktree path created by pi-spawn when launched with `worktree: true`. */
+  worktreePath?: string;
+  /** Source Git repo root owning `worktreePath` (for cleanup on close). */
+  worktreeRepoRoot?: string;
   state: AgentLifecycleState;
   createdAt: number;
   updatedAt: number;
@@ -179,6 +187,10 @@ export interface SpawnRequest {
   projectContext?: boolean;
   peerMessaging?: boolean;
   wait?: boolean;
+  /** Optional per-run wall-clock timeout in seconds (0 disables). */
+  timeoutSeconds?: number;
+  /** Launch child in a fresh detached Git worktree at HEAD (for concurrent writers). */
+  worktree?: boolean;
 }
 
 export interface ProgressSnapshot {
@@ -247,6 +259,7 @@ export interface RunnerCallbacks {
   requestApproval?: (req: ToolApprovalRequest) => Promise<boolean>;
   sendPeerMessage?: (input: PeerMessageInput) => Promise<string>;
   listPeers?: (selfChildId: string) => PeerInfo[];
+  onMissingChildExtensions?: (missingPaths: string[]) => void;
 }
 
 export interface LiveChildHandle {

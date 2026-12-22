@@ -61,19 +61,19 @@ Control Luna explicitly through the same command:
 /fast luna status
 ```
 
-When loaded in a Pi subagent, the extension uses the same saved speed for that child's model. To load it by default with `pi-subagents`, add this to Pi's user `settings.json` (merge into any existing `subagents` block):
+When loaded in a Pi subagent, the extension uses the same saved speed for that child's model. To load it by default with `pi-spawn`, add it to `piSpawn.childExtensions` in `~/.pi/agent/settings.json`:
 
 ```json
 {
-  "subagents": {
-    "defaultSubagentOnlyExtensions": [
+  "piSpawn": {
+    "childExtensions": [
       "~/.pi/agent/git/github.com/jtabke/pi-extensions/extensions/fast/index.ts"
     ]
   }
 }
 ```
 
-The example assumes the standard Pi agent directory and a GitHub package install. Restart Pi when idle after updating the extension and settings. If an agent already declares its own `subagentOnlyExtensions`, add the Fast path there instead of relying on the default. Leave the separate `pi-subagents` `fast` option unset with this setup; the extension only sets the request tier and no longer modifies launches. The old `/fast subagents` and `/fast all` commands no longer change settings, and the saved legacy `subagents` flag is ignored.
+The example assumes the standard Pi agent directory and a GitHub package install. Restart Pi when idle after updating the extension and settings. The old `/fast subagents` and `/fast all` commands no longer change settings, and the saved legacy `subagents` flag is ignored.
 
 Fast mode settings are stored in `~/.pi/agent/extensions/fast.json`. On startup, the extension migrates the former `luna-fast.json` file automatically. The old `{ "enabled": boolean }` format remains compatible and controls Luna only. The machine-local setting is not stored in this repository.
 
@@ -93,7 +93,7 @@ Sends a native notification when the parent Pi session finishes an agent turn an
 /notify-min [seconds|off|status]
 ```
 
-Settings are stored in `~/.pi/agent/notify-settings.json`. The default is enabled with no minimum turn duration. Debug output is written to `~/.pi/agent/notify-debug.log`. macOS uses `terminal-notifier` when available and falls back to `osascript`; Windows uses a toast notification; Kitty and other terminals use terminal notification escape sequences.
+Settings are stored in `~/.pi/agent/notify-settings.json`. The default is enabled with no minimum turn duration. Debug output is written to `~/.pi/agent/notify-debug.log`, which automatically trims itself to ~32 KB whenever it exceeds 64 KB so the log does not grow unbounded. macOS uses `terminal-notifier` when available and falls back to `osascript`; Windows uses a toast notification; Kitty and other terminals use terminal notification escape sequences.
 
 ### `ollama-auto-models`
 
@@ -132,9 +132,9 @@ Shows quota in Pi's terminal footer while an OpenAI OAuth model is active. The m
 Standalone Pi subagent extension built directly on Pi's public SDK (`createAgentSession`, `DefaultResourceLoader`, `ModelRuntime`, `SessionManager`) with no companion extensions and no workflow DSL.
 
 - **Two compact model-facing tools:**
-  - `subagent` — launches dynamic one-off specialists (inline `role` separate from `task`, optional Markdown `profile`, `model`, `thinking`, explicit `tools` including `[]`, `skills`, `context`, `cwd`, `wait`) or continues an existing child by `id`. Emits T3-compatible foreground `details.results` and background `details: { results: [], asyncId }` + `subagent-async` (`PI_SUBAGENT_ASYNC_JSON:`) widget snapshots.
-  - `subagent_control` — `list`, `status`, `send` (`steer`, `followUp`, `interrupt`, including to busy children), `wait`, and `stop`.
-- **Operator controls & capability ceilings:** Configured under `piSpawn` in `~/.pi/agent/settings.json` (and optionally tightened in `.pi/settings.json`). `delegatedTools` is independent of the parent's active tools, so a delegation-only parent can still launch authorized editing children while unauthorized requests are rejected rather than silently narrowed. `tools: []` creates a strictly zero-tool child.
+  - `subagent` — launches dynamic one-off specialists (inline `role` separate from `task`, optional Markdown `profile` with discovered user profiles listed directly in the tool description, `model`, `thinking`, explicit `tools` including `[]`, `skills`, `context`, `cwd`, optional isolated Git `worktree`, `timeoutSeconds`, `wait`) or continues an existing child by `id`. Emits T3-compatible foreground `details.results` and background `details: { results: [], asyncId }` + `subagent-async` (`PI_SUBAGENT_ASYNC_JSON:`) widget snapshots (in RPC mode) and a compact active widget (in TUI mode).
+  - `subagent_control` — `list`, `status`, `send` (`steer`, `followUp`, `interrupt`, including to busy children), `wait`, and `stop` (automatically removes clean child worktrees on `close: true` while preserving dirty ones).
+- **Operator controls, timeouts & capability ceilings:** Configured under `piSpawn` in `~/.pi/agent/settings.json` (and optionally tightened in `.pi/settings.json`). `delegatedTools` is independent of the parent's active tools, so a delegation-only parent can still launch authorized editing children while unauthorized requests are rejected rather than silently narrowed. `tools: []` creates a strictly zero-tool child. Default run timeouts (`defaultTimeoutSeconds: 900`) and child `bash` timeouts (`defaultBashTimeoutSeconds: 300`) prevent hung children from leaking concurrency slots, and missing `childExtensions` paths emit a one-time warning instead of failing silently.
 - **T3 runtime-mode preservation:** Reads `T3_PI_RUNTIME_MODE` and enforces `approval-required` / `auto-accept-edits` boundaries inside child sessions rather than silently bypassing T3 approvals.
 - **Native child extensions, live chat transcripts & interactive UI:** Loads approved Pi extensions listed in `piSpawn.childExtensions` (such as `extensions/fast/index.ts`) natively into children. Persists metadata under `~/.pi/agent/pi-spawn/sessions/`, native Pi JSONL transcripts under `~/.pi/agent/pi-spawn/transcripts/`, and live-updating readable Markdown chats under `~/.pi/agent/pi-spawn/chats/<id>.md` (linked directly in tool results and completion notices). Running bare `/spawn` opens an interactive picker (in both T3 Code and Pi TUI) to inspect chats and manually steer, reply, interrupt, or stop children without typing IDs.
 
@@ -144,10 +144,24 @@ Standalone Pi subagent extension built directly on Pi's public SDK (`createAgent
 
 > **Note:** If you also have `npm:pi-subagents` installed in `~/.pi/agent/settings.json`, disable/remove `pi-subagents` or set `piSpawn.toolName` to another name before restarting Pi so the two extensions do not conflict on the `subagent` tool name.
 
-Focused offline SDK tests (requires Bun and installed Pi 1.10.0):
+Focused offline SDK tests (requires Bun and an installed Pi release):
 
 ```bash
 bun test tests/pi-spawn.test.ts
+```
+
+### `tool-ergonomics`
+
+Non-invasive Pi hooks (`tool_call` + `tool_result`) that improve built-in `edit` and `bash` tool feedback without replacing Pi's system prompt, skills, `+codemode`, or streaming renderers:
+
+- **`edit` diff feedback:** Appends a capped (~3 KB) diff snippet from Pi's computed `details.diff` directly to the text returned to the model so it sees changed lines without re-reading the file.
+- **`bash` default timeout:** Injects a default `timeout` (300s, configurable via `PI_BASH_DEFAULT_TIMEOUT`, `0` to disable) when omitted by the model.
+- **`bash` progress-bar cleanup & head/tail truncation:** Collapses `\r` progress frames and, when Pi truncates long output to a temp file, shapes the text as 1/3 head + 2/3 tail (default 12,000 chars, `PI_BASH_MAX_OUTPUT_CHARS`) with `grep`/`sed` hints pointing to the saved file.
+
+Can also be added to `piSpawn.childExtensions` so subagents receive the same tool feedback.
+
+```bash
+bun test tests/tool-ergonomics.test.ts
 ```
 
 Machine-local settings and credentials for all extensions remain outside this repository. They are not stored here.

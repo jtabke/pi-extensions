@@ -192,6 +192,7 @@ export interface ChildToolPolicyOptions {
   runtimeMode: T3RuntimeMode | undefined;
   background: () => boolean;
   backgroundMutationsInRestrictedMode: boolean;
+  defaultBashTimeoutSeconds?: number;
   requestApproval?: (req: ToolApprovalRequest) => Promise<boolean>;
 }
 
@@ -218,6 +219,21 @@ export function createChildPolicyExtension(options: ChildToolPolicyOptions): Ext
           block: true,
           reason: `Tool "${toolName}" is not authorized for child "${options.childName}" (${options.childId}).`,
         };
+      }
+
+      // 1b. Inject default bash timeout when omitted so hung commands cannot leak slots.
+      if (
+        toolName === "bash" &&
+        options.defaultBashTimeoutSeconds &&
+        options.defaultBashTimeoutSeconds > 0 &&
+        typeof event.input === "object" &&
+        event.input !== null &&
+        !Array.isArray(event.input)
+      ) {
+        const input = event.input as Record<string, unknown>;
+        if (input.timeout === undefined) {
+          input.timeout = options.defaultBashTimeoutSeconds;
+        }
       }
 
       // 2. Peer tools & read-only built-in tools never need T3 approval.
